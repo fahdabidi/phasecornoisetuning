@@ -190,6 +190,110 @@ def match_pair(desc_a, desc_b, wta_k):
     return sorted(matches, key=lambda m: m.distance)
 
 
+def build_anchor_tracks(frame_features, wta_k):
+    """
+    Build tracks anchored to frame 1 keypoints.
+
+    Returns dict:
+      anchor_idx -> {
+        "observations": {frame_idx0: {"kp_idx", "x", "y"}, ...},
+        "match_distances": [...],
+      }
+    """
+    tracks = {}
+    if not frame_features:
+        return tracks
+    anchor = frame_features[0]
+    anchor_desc = anchor["descriptors"]
+    anchor_kps = anchor["keypoints"]
+    if anchor_desc is None or len(anchor_desc) == 0:
+        return tracks
+
+    for a_idx, kp in enumerate(anchor_kps):
+        tracks[a_idx] = {
+            "observations": {
+                0: {
+                    "kp_idx": int(a_idx),
+                    "x": float(kp.pt[0]),
+                    "y": float(kp.pt[1]),
+                }
+            },
+            "match_distances": [],
+        }
+
+    for fi in range(1, len(frame_features)):
+        other = frame_features[fi]
+        matches = match_pair(anchor_desc, other["descriptors"], wta_k)
+        kps_b = other["keypoints"]
+        for m in matches:
+            a_idx = int(m.queryIdx)
+            b_idx = int(m.trainIdx)
+            if b_idx >= len(kps_b):
+                continue
+            kp = kps_b[b_idx]
+            tracks[a_idx]["observations"][fi] = {
+                "kp_idx": b_idx,
+                "x": float(kp.pt[0]),
+                "y": float(kp.pt[1]),
+            }
+            tracks[a_idx]["match_distances"].append(float(m.distance))
+    return tracks
+
+
+def filter_stable_tracks(tracks, frame_count, require_all_frames=True, max_xy_variance=0.1):
+    stable = []
+    rejected_missing = []
+    rejected_variance = []
+
+    for a_idx, td in tracks.items():
+        obs = td["observations"]
+        if require_all_frames and len(obs) != frame_count:
+            rejected_missing.append(int(a_idx))
+            continue
+
+        arr = np.array([[obs[i]["x"], obs[i]["y"]] for i in sorted(obs.keys())], dtype=np.float64)
+        vxy = np.var(arr, axis=0)
+        xy_variance = float(vxy[0] + vxy[1])
+        rms_jitter = float(np.sqrt(np.mean((arr - np.mean(arr, axis=0)) ** 2)))
+        if xy_variance > max_xy_variance:
+            rejected_variance.append({
+                "anchor_keypoint_index": int(a_idx),
+                "xy_variance": xy_variance,
+                "rms_jitter": rms_jitter,
+            })
+            continue
+
+        stable.append({
+            "anchor_keypoint_index": int(a_idx),
+            "xy_variance": xy_variance,
+            "rms_jitter": rms_jitter,
+            "observations": [
+                {
+                    "frame_index": int(fi + 1),
+                    "frame_index0": int(fi),
+                    "kp_idx": int(obs[fi]["kp_idx"]),
+                    "x": float(obs[fi]["x"]),
+                    "y": float(obs[fi]["y"]),
+                }
+                for fi in sorted(obs.keys())
+            ],
+            "distance_mean": float(np.mean(td["match_distances"])) if td["match_distances"] else 0.0,
+        })
+
+    return stable, rejected_missing, rejected_variance
+
+
+def draw_filtered_overlay(frame, keypoints, keep_indices_set):
+    keep_kps = [kp for i, kp in enumerate(keypoints) if i in keep_indices_set]
+    return cv2.drawKeypoints(
+        frame,
+        keep_kps,
+        None,
+        color=(0, 255, 0),
+        flags=cv2.DRAW_MATCHES_FLAGS_DRAW_RICH_KEYPOINTS,
+    )
+
+
 def analyze_tracks(frame_features, wta_k):
     # anchor on frame 0
     if not frame_features:
@@ -267,6 +371,8 @@ def main():
     parser.add_argument("--score-type", type=str, choices=["FAST", "HARRIS"], default="FAST")
     parser.add_argument("--patch-size", type=int, default=10)
     parser.add_argument("--fast-threshold", type=int, default=12)
+    parser.add_argument("--require-all-frames", action="store_true", default=True)
+    parser.add_argument("--max-xy-variance", type=float, default=0.1)
 
     args = parser.parse_args()
 
@@ -333,6 +439,27 @@ def main():
             "serialized_features": serialize_keypoints_and_descriptors(keypoints, descriptors),
         })
 
+    tracks = build_anchor_tracks(frame_features, args.wta_k)
+    stable_tracks, rejected_missing, rejected_variance = filter_stable_tracks(
+        tracks,
+        frame_count=len(frame_features),
+        require_all_frames=args.require_all_frames,
+        max_xy_variance=args.max_xy_variance,
+    )
+
+    keep_by_frame = {fi: set() for fi in range(len(frame_features))}
+    for t in stable_tracks:
+        for obs in t["observations"]:
+            fi0 = int(obs["frame_index0"])
+            keep_by_frame[fi0].add(int(obs["kp_idx"]))
+
+    for fi0, ff in enumerate(frame_features):
+        stable_overlay = draw_filtered_overlay(frames[fi0], ff["keypoints"], keep_by_frame[fi0])
+        stable_overlay_path = os.path.join(args.output_dir, f"mode5_frame_{fi0+1:02d}_orb_stable_overlay.png")
+        cv2.imwrite(stable_overlay_path, stable_overlay)
+        ff["stable_overlay_path"] = stable_overlay_path
+        ff["stable_keypoint_indices"] = sorted(int(v) for v in keep_by_frame[fi0])
+
     pair_matches = []
     # adjacent matches
     for i in range(len(frame_features) - 1):
@@ -391,19 +518,32 @@ def main():
             "scoreType": args.score_type,
             "patchSize": args.patch_size,
             "fastThreshold": args.fast_threshold,
+            "require_all_frames": bool(args.require_all_frames),
+            "max_xy_variance": float(args.max_xy_variance),
         },
         "frames": [
             {
                 "frame_index": ff["frame_index"],
                 "raw_path": ff["raw_path"],
                 "overlay_path": ff["overlay_path"],
+                "stable_overlay_path": ff["stable_overlay_path"],
                 "keypoint_count": len(ff["keypoints"]),
+                "stable_keypoint_count": len(ff["stable_keypoint_indices"]),
+                "stable_keypoint_indices": ff["stable_keypoint_indices"],
                 "features": ff["serialized_features"],
             }
             for ff in frame_features
         ],
         "match_summary": pair_matches,
         "variance_report": track_report,
+        "stable_filter_report": {
+            "stable_track_count": len(stable_tracks),
+            "rejected_not_all_frames_count": len(rejected_missing),
+            "rejected_variance_count": len(rejected_variance),
+            "rejected_not_all_frames_anchor_indices": rejected_missing,
+            "rejected_variance_examples": rejected_variance[:100],
+            "stable_tracks": stable_tracks,
+        },
     }
 
     json_path = os.path.join(args.output_dir, "mode5_orb_features.json")
@@ -420,12 +560,19 @@ def main():
     print(f"Saved JSON: {json_path}")
     print(f"Saved CSV:  {csv_path}")
     print("Per-frame keypoints:", [len(ff["keypoints"]) for ff in frame_features])
+    print("Per-frame stable keypoints:", [len(ff["stable_keypoint_indices"]) for ff in frame_features])
     print("Variance report:", {
         "track_count": track_report.get("track_count"),
         "mean_xy_variance": track_report.get("mean_xy_variance"),
         "median_xy_variance": track_report.get("median_xy_variance"),
         "max_xy_variance": track_report.get("max_xy_variance"),
         "rms_jitter": track_report.get("rms_jitter"),
+    })
+    print("Stable filter report:", {
+        "stable_track_count": len(stable_tracks),
+        "rejected_not_all_frames_count": len(rejected_missing),
+        "rejected_variance_count": len(rejected_variance),
+        "max_xy_variance": args.max_xy_variance,
     })
 
 
