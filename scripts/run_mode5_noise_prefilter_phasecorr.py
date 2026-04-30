@@ -139,9 +139,17 @@ def summarize_pairs(pair_rows):
         "x_mean": float(np.mean(xs)),
         "x_variance": float(np.var(xs)),
         "x_stddev": float(np.std(xs)),
+        "x_p95": float(np.percentile(xs, 95)),
+        "x_p99": float(np.percentile(xs, 99)),
+        "abs_x_p95": float(np.percentile(np.abs(xs), 95)),
+        "abs_x_p99": float(np.percentile(np.abs(xs), 99)),
         "y_mean": float(np.mean(ys)),
         "y_variance": float(np.var(ys)),
         "y_stddev": float(np.std(ys)),
+        "y_p95": float(np.percentile(ys, 95)),
+        "y_p99": float(np.percentile(ys, 99)),
+        "abs_y_p95": float(np.percentile(np.abs(ys), 95)),
+        "abs_y_p99": float(np.percentile(np.abs(ys), 99)),
         "response_mean": float(np.mean(rs)),
         "response_median": float(np.median(rs)),
         "response_stddev": float(np.std(rs)),
@@ -163,6 +171,8 @@ def main():
     p.add_argument("--use-hanning-window", action="store_true", default=False)
     p.add_argument("--anchor-first-frame", action="store_true", default=True,
                    help="Use first captured frame as fixed anchor for all phase correlation pairs.")
+    p.add_argument("--mean-anchor-frames", type=int, default=0,
+                   help="If >0, use mean of first N frames as anchor and correlate subsequent frames against it.")
     p.add_argument("--no-prefilter", action="store_true",
                    help="Bypass adaptive coring; run phase correlation directly on raw frames.")
     p.add_argument("--no-save-frames", action="store_true",
@@ -231,7 +241,24 @@ def main():
             cv2.imwrite(os.path.join(args.output_dir, f"active_frame_{i:02d}_mask.png"), np.clip(mask * 255.0, 0, 255).astype(np.uint8))
 
     if len(filtered_frames) >= 2:
-        if args.anchor_first_frame:
+        if args.mean_anchor_frames > 0:
+            n_anchor = min(max(1, int(args.mean_anchor_frames)), len(filtered_frames) - 1)
+            anchor = np.ascontiguousarray(np.mean(
+                np.stack(filtered_frames[:n_anchor], axis=0).astype(np.float32), axis=0
+            ).astype(np.float32))
+            for i in range(n_anchor, len(filtered_frames)):
+                curr = np.ascontiguousarray(filtered_frames[i].astype(np.float32))
+                if hanning is not None:
+                    (dx, dy), response = cv2.phaseCorrelate(anchor, curr, hanning)
+                else:
+                    (dx, dy), response = cv2.phaseCorrelate(anchor, curr)
+                pair_rows.append({
+                    "pair": f"mean[1..{n_anchor}]->{i+1}",
+                    "dx": float(dx),
+                    "dy": float(dy),
+                    "response": float(response),
+                })
+        elif args.anchor_first_frame:
             anchor = np.ascontiguousarray(filtered_frames[0].astype(np.float32))
             for i in range(1, len(filtered_frames)):
                 curr = np.ascontiguousarray(filtered_frames[i].astype(np.float32))
@@ -288,7 +315,11 @@ def main():
             "use_hanning_window": bool(args.use_hanning_window),
         },
         "phasecorrelate": {
-            "mode": "anchor_first_frame" if args.anchor_first_frame else "adjacent_frames",
+            "mode": (
+                "mean_anchor" if args.mean_anchor_frames > 0 else
+                ("anchor_first_frame" if args.anchor_first_frame else "adjacent_frames")
+            ),
+            "mean_anchor_frames": int(args.mean_anchor_frames),
             "pair_count": len(pair_rows),
             "pairs": pair_rows,
             "stats": stats,
@@ -302,6 +333,8 @@ def main():
     print(f"phase correlation pairs: {len(pair_rows)}")
     print(f"x variance/stddev: {stats['x_variance']} / {stats['x_stddev']}")
     print(f"y variance/stddev: {stats['y_variance']} / {stats['y_stddev']}")
+    print(f"x p95/p99: {stats['x_p95']} / {stats['x_p99']}")
+    print(f"y p95/p99: {stats['y_p95']} / {stats['y_p99']}")
     print(f"csv: {csv_path}")
     print(f"report: {report_path}")
 
